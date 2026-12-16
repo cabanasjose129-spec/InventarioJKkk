@@ -329,6 +329,20 @@ input:focus, select:focus{ border-color: var(--amber); }
 .move-tag.salida{ background: rgba(193,68,60,0.25); color: #f2a9a2; }
 .move-desc{ flex:1; }
 .move-desc b{ color: var(--paper); }
+.move-stock{
+  display:inline-block;
+  margin-left: 6px;
+  font-family:'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--paper);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+.move-stock b{ color: var(--amber); font-size: 12px; }
+.move-stock em{ font-style: normal; color: var(--paper-dim); font-size: 10px; }
 .move-date{ font-family:'JetBrains Mono', monospace; font-size:11px; color: var(--paper-dim); white-space:nowrap; }
 
 /* ---------- MODAL ---------- */
@@ -998,7 +1012,7 @@ async function transferirItem(depOrigen, itemId, cantidad, nota){
 
     const nuevoD = [...arrD];
     const idxD = arrD.findIndex(d => mismoArticulo(itemO, d));
-    let itemDId, creadoEnDestino = false;
+    let itemDId, stockDestino, creadoEnDestino = false;
     if(idxD === -1){
       // El artículo no existía en el destino: se crea con los mismos datos y mínimo 0.
       const nuevo = {
@@ -1008,10 +1022,12 @@ async function transferirItem(depOrigen, itemId, cantidad, nota){
       };
       nuevoD.push(nuevo);
       itemDId = nuevo.id;
+      stockDestino = nuevo.cantidad;
       creadoEnDestino = true;
     } else {
       nuevoD[idxD] = { ...arrD[idxD], cantidad: arrD[idxD].cantidad + cantidad };
       itemDId = arrD[idxD].id;
+      stockDestino = nuevoD[idxD].cantidad;
     }
 
     tx.set(refOrigen, { items: nuevoO });
@@ -1024,9 +1040,11 @@ async function transferirItem(depOrigen, itemId, cantidad, nota){
     const refMovSalida = window.fb.doc(window.fb.collection(window.fb.db, 'movimientos'));
     const refMovEntrada = window.fb.doc(window.fb.collection(window.fb.db, 'movimientos'));
     tx.set(refMovSalida, { itemId, deposito: depOrigen, tipo: 'salida', cantidad,
-      nota: prefijo + 'Traspaso a ' + nombreCortoDep(depDestino), fecha, ts: ahora + 1, traspasoId });
+      nota: prefijo + 'Traspaso a ' + nombreCortoDep(depDestino), fecha, ts: ahora + 1, traspasoId,
+      stockResultante: nuevoO[idxO].cantidad });
     tx.set(refMovEntrada, { itemId: itemDId, deposito: depDestino, tipo: 'entrada', cantidad,
-      nota: prefijo + 'Traspaso desde ' + nombreCortoDep(depOrigen), fecha, ts: ahora, traspasoId });
+      nota: prefijo + 'Traspaso desde ' + nombreCortoDep(depOrigen), fecha, ts: ahora, traspasoId,
+      stockResultante: stockDestino });
 
     resultado = { ok: true, origen: nuevoO[idxO], creadoEnDestino };
   });
@@ -1278,11 +1296,17 @@ function renderMoves(){
   list.innerHTML = sorted.map(({ m, dep, item }) => {
     const desc = item ? `${item.modelo} ${item.color} T${item.talle}` : '(eliminado)';
     const depLabel = dep === 'jk' ? 'JK' : 'Gallegos';
+    // Stock que quedó después de este movimiento (los movimientos anteriores a esta función no lo tienen guardado)
+    let stockHtml = '';
+    if(typeof m.stockResultante === 'number'){
+      const antes = m.stockResultante + (m.tipo === 'entrada' ? -m.cantidad : m.cantidad);
+      stockHtml = `<span class="move-stock">Stock: <b>${m.stockResultante}</b> <em>(antes ${antes})</em></span>`;
+    }
     const hora = m.ts ? new Date(m.ts).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }) : '';
     return `
     <div class="move-row">
       <span class="move-tag ${m.tipo}">${m.tipo === 'entrada' ? '↑ Entrada' : '↓ Salida'}</span>
-      <span class="move-desc"><b>${m.cantidad}</b> — ${desc}${m.nota ? ' · ' + m.nota : ''} <span style="color:var(--paper-dim); font-family:'JetBrains Mono', monospace; font-size:10px;">· ${depLabel}</span></span>
+      <span class="move-desc"><b>${m.cantidad}</b> — ${desc}${m.nota ? ' · ' + m.nota : ''} <span style="color:var(--paper-dim); font-family:'JetBrains Mono', monospace; font-size:10px;">· ${depLabel}</span>${stockHtml}</span>
       <span class="move-date">${m.fecha}${hora ? ' · ' + hora : ''}</span>
     </div>`;
   }).join('');
@@ -1492,7 +1516,7 @@ $('saveMove').addEventListener('click', async () => {
       $('moveErr').classList.add('show');
       return;
     }
-    await addMovimiento({ itemId, deposito: dep, tipo, cantidad, nota, fecha: todayStr(), ts: Date.now() });
+    await addMovimiento({ itemId, deposito: dep, tipo, cantidad, nota, fecha: todayStr(), ts: Date.now(), stockResultante: resultado.item.cantidad });
     $('moveOverlay').classList.remove('show');
   }catch(e){
     $('moveErr').textContent = 'Error al guardar en la base. Probá de nuevo.';
@@ -1734,7 +1758,7 @@ async function applyMovementScan(code){
         beep(false);
         scanFeedback(`✕ Stock insuficiente de ${item.modelo} ${item.color} T${item.talle}`, false);
       } else {
-        await addMovimiento({ itemId: item.id, deposito: dep, tipo, cantidad, nota: '', fecha: todayStr(), ts: Date.now() });
+        await addMovimiento({ itemId: item.id, deposito: dep, tipo, cantidad, nota: '', fecha: todayStr(), ts: Date.now(), stockResultante: resultado.item.cantidad });
         $('mItem').value = item.id;
         $('mItemInput').value = labelDeItem(resultado.item);
         beep(true);
