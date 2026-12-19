@@ -436,6 +436,10 @@ input:focus, select:focus{ border-color: var(--amber); }
 .scan-feedback.ok{ background:#2a8a55; }
 .scan-feedback.bad{ background:#b8342b; }
 .scan-feedback small{ display:block; font-weight:400; font-size:11px; opacity:.85; margin-top:3px; }
+.zoom-row{ display:none; align-items:center; gap:8px; margin-top:8px; }
+.zoom-row input[type=range]{ flex:1; padding:0; border:none; background:none; accent-color: var(--amber-dark); }
+.zoom-row span{ font-family:'JetBrains Mono', monospace; font-size:11px; color: var(--ink-soft); min-width:34px; text-align:center; }
+.scan-info{ font-family:'JetBrains Mono', monospace; font-size:10px; color: var(--ink-soft); text-align:center; margin-top:4px; min-height:12px; }
 .scan-flash{
   position:absolute; inset:0;
   border: 6px solid transparent;
@@ -858,7 +862,7 @@ input:focus, select:focus{ border-color: var(--amber); }
       <div style="display:flex; gap:6px;">
         <button type="button" id="flashBtn" title="Activar/desactivar flash" style="display:none; background:none; border:1px solid #cabf9f; border-radius:6px; width:30px; height:30px; cursor:pointer; font-size:14px;">🔦</button>
         <button type="button" id="switchCamBtn" title="Cambiar cámara" style="display:none; background:none; border:1px solid #cabf9f; border-radius:6px; width:30px; height:30px; cursor:pointer; font-size:14px;">🔄</button>
-        <button type="button" id="scanSettingsBtn" title="Configurar largo del código base" style="background:none; border:1px solid #cabf9f; border-radius:6px; width:30px; height:30px; cursor:pointer; font-size:14px;">⚙️</button>
+        <button type="button" id="calidadBtn" title="Calidad de imagen de la cámara (HD / FHD / 4K)" style="background:none; border:1px solid #cabf9f; border-radius:6px; min-width:30px; height:30px; padding:0 6px; cursor:pointer; font-size:11px; font-weight:700; font-family:'JetBrains Mono', monospace;">FHD</button>
       </div>
     </div>
     <div class="scan-frame" style="margin-top:12px;">
@@ -866,8 +870,14 @@ input:focus, select:focus{ border-color: var(--amber); }
       <div class="scan-guide"></div>
       <div class="scan-flash" id="scanFlash"></div>
     </div>
+    <div class="zoom-row" id="zoomRow">
+      <span>🔍</span>
+      <input type="range" id="zoomRange" min="1" max="4" step="0.1" value="1">
+      <span id="zoomLabel">1.0×</span>
+    </div>
     <div class="scan-feedback" id="scanFeedback"></div>
     <p class="scan-status" id="scanStatus">Apunt&aacute; la c&aacute;mara al c&oacute;digo de barras...</p>
+    <div class="scan-info" id="scanInfo"></div>
     <div class="modal-actions">
       <button class="btn btn-ghost" id="cancelScan">Cancelar</button>
     </div>
@@ -977,6 +987,29 @@ async function actualizarItemPorId(dep, itemId, mutarItem){
     return copia;
   });
   return { cancelado, item: itemFinal };
+}
+
+// Entrada o salida en UNA sola operación de Firebase: actualiza el stock y registra el movimiento juntos.
+// Antes eran dos llamadas seguidas (más lento) y, si la segunda fallaba, el stock cambiaba sin quedar registrado.
+async function aplicarMovimiento(dep, itemId, tipo, cantidad, nota){
+  const ref = window.fb.doc(window.fb.db, 'depositos', dep === 'jk' ? 'jk' : 'gallegos');
+  let resultado = null;
+  await window.fb.runTransaction(window.fb.db, async (tx) => {
+    const snap = await tx.get(ref);
+    const arr = snap.exists() ? (snap.data().items || []) : [];
+    const idx = arr.findIndex(i => i.id === itemId);
+    if(idx === -1){ resultado = { error: 'no-existe' }; return; }
+    const actual = arr[idx];
+    const nueva = actual.cantidad + (tipo === 'entrada' ? cantidad : -cantidad);
+    if(nueva < 0){ resultado = { error: 'sin-stock', disponible: actual.cantidad }; return; }
+    const nuevoArr = [...arr];
+    nuevoArr[idx] = { ...actual, cantidad: nueva };
+    tx.set(ref, { items: nuevoArr });
+    const refMov = window.fb.doc(window.fb.collection(window.fb.db, 'movimientos'));
+    tx.set(refMov, { itemId, deposito: dep, tipo, cantidad, nota: nota || '', fecha: todayStr(), ts: Date.now(), stockResultante: nueva });
+    resultado = { ok: true, item: nuevoArr[idx] };
+  });
+  return resultado;
 }
 
 function nombreCortoDep(dep){ return dep === 'jk' ? 'JK' : 'Gallegos'; }
@@ -1130,15 +1163,34 @@ $('loginPassword').addEventListener('keydown', (e) => { if(e.key === 'Enter') $(
 const IDS_GALLEGOS = { search:'searchInput', modelo:'filterModelo', color:'filterColor', talle:'filterTalle', list:'itemsList' };
 const IDS_JK = { search:'searchInputJK', modelo:'filterModeloJK', color:'filterColorJK', talle:'filterTalleJK', list:'jkList' };
 
+// ---- Redibujado ----
+// Firebase avisa varias veces por cada guardado, y dibujar las listas completas (1751 filas por depósito)
+// en cada aviso congelaba la página, y con ella la lectura de la cámara. Por eso:
+//  1) los avisos cercanos se juntan en un solo redibujado,
+//  2) solo se dibuja la pestaña que estás viendo (las otras se dibujan al abrirlas),
+//  3) con la cámara abierta no se dibuja nada hasta cerrarla.
+let renderPendiente = false;
+let renderTimer = null;
+let tabActual = 'inv';
+const pestanaSucia = { inv: true, jk: true, low: true, mov: true };
+
 function render(){
-  renderFilterOptionsFor(items, IDS_GALLEGOS);
-  renderFilterOptionsFor(itemsJK, IDS_JK);
-  renderItems();
-  renderItemsJK();
+  if($('scanOverlay').classList.contains('show')){ renderPendiente = true; return; }
+  if(renderTimer) return;
+  renderTimer = setTimeout(() => { renderTimer = null; renderAhora(); }, 50);
+}
+function renderAhora(){
+  for(const k in pestanaSucia) pestanaSucia[k] = true;
   renderStats();
-  renderLowStock();
-  renderMoves();
-  renderMoveItemSelect();
+  dibujarPestana(tabActual);
+}
+function dibujarPestana(tab){
+  if(!pestanaSucia[tab]) return;
+  pestanaSucia[tab] = false;
+  if(tab === 'inv'){ renderFilterOptionsFor(items, IDS_GALLEGOS); renderItems(); }
+  else if(tab === 'jk'){ renderFilterOptionsFor(itemsJK, IDS_JK); renderItemsJK(); }
+  else if(tab === 'low'){ renderLowStock(); }
+  else if(tab === 'mov'){ renderMoves(); }
 }
 
 function renderFilterOptionsFor(arr, ids){
@@ -1340,7 +1392,8 @@ function switchTab(tab){
   $('tab-jk').style.display = tab === 'jk' ? 'block' : 'none';
   $('tab-mov').style.display = tab === 'mov' ? 'block' : 'none';
   $('tab-low').style.display = tab === 'low' ? 'block' : 'none';
-  if(tab === 'low') renderLowStock();
+  tabActual = tab;
+  dibujarPestana(tab);
   if(tab === 'inv' || tab === 'jk') depositoActivo = tab === 'jk' ? 'jk' : 'gallegos';
 }
 document.querySelectorAll('.tabbtn').forEach(btn => {
@@ -1505,18 +1558,14 @@ $('saveMove').addEventListener('click', async () => {
   }
 
   try{
-    const resultado = await actualizarItemPorId(dep, itemId, (it) => {
-      const nuevaCantidad = it.cantidad + (tipo === 'entrada' ? cantidad : -cantidad);
-      if(tipo === 'salida' && nuevaCantidad < 0) return null;
-      it.cantidad = nuevaCantidad;
-      return it;
-    });
-    if(resultado.cancelado){
-      $('moveErr').textContent = 'No hay stock suficiente para esa salida.';
+    const r = await aplicarMovimiento(dep, itemId, tipo, cantidad, nota);
+    if(r.error){
+      $('moveErr').textContent = r.error === 'sin-stock'
+        ? `No hay stock suficiente para esa salida (disponible: ${r.disponible}).`
+        : 'Esa suela ya no existe en el depósito.';
       $('moveErr').classList.add('show');
       return;
     }
-    await addMovimiento({ itemId, deposito: dep, tipo, cantidad, nota, fecha: todayStr(), ts: Date.now(), stockResultante: resultado.item.cantidad });
     $('moveOverlay').classList.remove('show');
   }catch(e){
     $('moveErr').textContent = 'Error al guardar en la base. Probá de nuevo.';
@@ -1592,6 +1641,21 @@ function beep(ok){
   }
 }
 
+// Medidor (se muestra bajo la cámara): resolución real, cuánto tarda analizar cada imagen y el tipo de código leído.
+let scanInfoBase = '';
+let tiempoAnalisisMs = 0;
+let ultimoFormato = '';
+let infoTs = 0;
+function refrescarInfoEscaneo(forzar){
+  const ahora = performance.now();
+  if(!forzar && ahora - infoTs < 800) return;
+  infoTs = ahora;
+  if(!scanInfoBase){ $('scanInfo').textContent = ''; return; }
+  const ms = tiempoAnalisisMs ? ` · análisis ${Math.round(tiempoAnalisisMs)} ms` : '';
+  const fmt = ultimoFormato ? ` · ${ultimoFormato}` : '';
+  $('scanInfo').textContent = scanInfoBase + ms + fmt;
+}
+
 let camarasDisponibles = [];
 let camaraIndexActual = 0;
 let torchActivo = false;
@@ -1609,38 +1673,119 @@ async function listarCamaras(){
   }catch(e){ camarasDisponibles = []; }
 }
 
+/* ---------- Calidad de cámara, foco y zoom ---------- */
+const CALIDADES = {
+  hd:  { w:1280, h:720,  etiqueta:'HD'  },
+  fhd: { w:1920, h:1080, etiqueta:'FHD' },
+  max: { w:3840, h:2160, etiqueta:'4K'  }
+};
+const ORDEN_CALIDAD = ['hd', 'fhd', 'max'];
+function leerCalidad(){ try{ const q = localStorage.getItem('inv_suelas_calidad'); return CALIDADES[q] ? q : 'fhd'; }catch(e){ return 'fhd'; } }
+function guardarCalidad(q){ try{ localStorage.setItem('inv_suelas_calidad', q); }catch(e){} }
+function leerZoom(){ try{ const z = parseFloat(localStorage.getItem('inv_suelas_zoom')); return isNaN(z) ? null : z; }catch(e){ return null; } }
+function guardarZoom(z){ try{ localStorage.setItem('inv_suelas_zoom', String(z)); }catch(e){} }
+
+// Pide la mayor resolución razonable (si el celular no llega, el navegador usa la más cercana).
+function restriccionesCamara(deviceId){
+  const c = CALIDADES[leerCalidad()];
+  const video = { width: { ideal: c.w }, height: { ideal: c.h }, frameRate: { ideal: 30 } };
+  if(deviceId) video.deviceId = { exact: deviceId }; else video.facingMode = 'environment';
+  return { video };
+}
+
+async function ajustarCamara(track){
+  let caps = {};
+  try{ caps = track.getCapabilities ? track.getCapabilities() : {}; }catch(e){}
+  const c = CALIDADES[leerCalidad()];
+
+  // En algunos celulares, en vertical, el navegador entrega la imagen "girada" y queda en menor
+  // resolución de la pedida: si pasa eso, se prueba con las medidas invertidas.
+  try{
+    const s = track.getSettings();
+    if(Math.max(s.width || 0, s.height || 0) < c.w * 0.75){
+      await track.applyConstraints({ width: { ideal: c.h }, height: { ideal: c.w } });
+    }
+  }catch(e){}
+
+  // Enfoque continuo: la cámara reajusta el foco sola mientras te acercás o alejás de la caja.
+  let foco = '';
+  try{
+    if(caps.focusMode && caps.focusMode.includes('continuous')){
+      await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+      foco = ' · foco continuo';
+    }
+  }catch(e){}
+
+  // Zoom (solo si el celular lo permite por software).
+  const fila = $('zoomRow');
+  if(caps.zoom && typeof caps.zoom.max === 'number'){
+    const min = (typeof caps.zoom.min === 'number') ? caps.zoom.min : 1;
+    const max = caps.zoom.max;
+    const paso = caps.zoom.step || 0.1;
+    let z = leerZoom();
+    if(z === null) z = min;
+    z = Math.min(max, Math.max(min, z));
+    const rango = $('zoomRange');
+    rango.min = min; rango.max = max; rango.step = paso; rango.value = z;
+    try{ await track.applyConstraints({ advanced: [{ zoom: z }] }); }catch(e){}
+    $('zoomLabel').textContent = z.toFixed(1) + '×';
+    fila.style.display = 'flex';
+  } else {
+    fila.style.display = 'none';
+  }
+
+  let s2 = {};
+  try{ s2 = track.getSettings ? track.getSettings() : {}; }catch(e){}
+  scanInfoBase = `${s2.width || '?'}×${s2.height || '?'}${foco}`;
+  tiempoAnalisisMs = 0;
+  refrescarInfoEscaneo(true);
+}
+
 async function iniciarStream(constraints){
   if(scanStream){
     scanStream.getTracks().forEach(t => t.stop());
     scanStream = null;
   }
-  scanStream = await navigator.mediaDevices.getUserMedia(constraints);
+  const nuevo = await navigator.mediaDevices.getUserMedia(constraints);
+  if(!$('scanOverlay').classList.contains('show')){
+    // se cerró la ventana mientras la cámara arrancaba: se apaga para no dejarla prendida
+    nuevo.getTracks().forEach(t => t.stop());
+    return;
+  }
+  scanStream = nuevo;
   const video = $('scanVideo');
   video.srcObject = scanStream;
   await video.play();
 
+  const track = scanStream.getVideoTracks()[0];
   torchActivo = false;
   $('flashBtn').style.background = 'none';
   let soportaFlash = false;
   try{
-    const track = scanStream.getVideoTracks()[0];
     const caps = track.getCapabilities ? track.getCapabilities() : {};
     soportaFlash = !!caps.torch;
   }catch(e){ soportaFlash = false; }
   $('flashBtn').style.display = soportaFlash ? 'flex' : 'none';
   $('flashBtn').style.alignItems = 'center';
   $('flashBtn').style.justifyContent = 'center';
+
+  await ajustarCamara(track);
 }
 
 async function openScanner(target){
   scanTarget = target;
   scanPaused = false;
+  lecturaPrevia = { code: null, aceptadoTs: -1e9, vistoTs: -1e9, extraMismo: 0 };
   ensureAudioCtx();
   $('scanStatus').textContent = target === 'movimiento'
     ? ($('mTipo').value === 'transferencia'
         ? `Escaneá cada suela: sale de ${nombreCortoDep($('mDeposito').value)} y entra a ${nombreCortoDep($('mDeposito').value === 'jk' ? 'gallegos' : 'jk')}.`
         : `Escaneá cada suela: se suma o resta sola del Depósito ${nombreCortoDep($('mDeposito').value)}.`)
     : 'Apuntá la cámara al código de barras...';
+  scanInfoBase = ''; tiempoAnalisisMs = 0; ultimoFormato = '';
+  $('scanInfo').textContent = '';
+  $('zoomRow').style.display = 'none';
+  $('calidadBtn').textContent = CALIDADES[leerCalidad()].etiqueta;
   $('scanFeedback').className = 'scan-feedback';
   $('scanFlash').className = 'scan-flash';
   $('scanOverlay').classList.add('show');
@@ -1652,14 +1797,17 @@ async function openScanner(target){
   try{
     await listarCamaras();
     const preferida = leerCamaraPreferida();
-    let constraints;
+    let deviceId = null;
     if(preferida && camarasDisponibles.some(c => c.deviceId === preferida)){
-      constraints = { video: { deviceId: { exact: preferida } } };
+      deviceId = preferida;
       camaraIndexActual = camarasDisponibles.findIndex(c => c.deviceId === preferida);
-    } else {
-      constraints = { video: { facingMode: 'environment' } };
     }
-    await iniciarStream(constraints);
+    try{
+      await iniciarStream(restriccionesCamara(deviceId));
+    }catch(e){
+      if(deviceId) await iniciarStream(restriccionesCamara(null)); // la cámara guardada ya no está: usa la trasera por defecto
+      else throw e;
+    }
     await listarCamaras(); // ahora hay permiso, así que ya trae los nombres de cada cámara
     $('switchCamBtn').style.display = camarasDisponibles.length > 1 ? 'flex' : 'none';
     $('switchCamBtn').style.alignItems = 'center';
@@ -1668,12 +1816,22 @@ async function openScanner(target){
     const detector = new BarcodeDetector({ formats: ['ean_13','ean_8','upc_a','upc_e','code_128','code_39','itf','codabar'] });
     const tick = async () => {
       if(!scanStream) return;
-      if(!scanPaused){
-        try{
-          const codes = await detector.detect($('scanVideo'));
-          if(codes.length > 0){ handleScanResult(codes[0].rawValue); }
-        }catch(e){ /* frame sin datos válidos, seguir intentando */ }
-      }
+      try{
+        const video = $('scanVideo');
+        if(video.readyState >= 2 && video.videoWidth > 0){
+          const t0 = performance.now();
+          const codes = await detector.detect(video);
+          const dt = performance.now() - t0;
+          tiempoAnalisisMs = tiempoAnalisisMs ? tiempoAnalisisMs * 0.85 + dt * 0.15 : dt;
+          if(!scanStream) return; // se cerró la cámara mientras se analizaba la imagen
+          if(codes.length > 0){
+            const elegido = elegirCodigoCentral(codes, video);
+            if(elegido.format) ultimoFormato = elegido.format;
+            handleScanResult(elegido.rawValue);
+          }
+          refrescarInfoEscaneo(false);
+        }
+      }catch(e){ /* frame sin datos válidos, seguir intentando */ }
       scanRAF = requestAnimationFrame(tick);
     };
     scanRAF = requestAnimationFrame(tick);
@@ -1693,9 +1851,47 @@ function encontrarItemPorCodigo(code, arr){
   return mejor;
 }
 
+/* ---- LECTURA RÁPIDA ---- */
+let lecturaPrevia = { code: null, aceptadoTs: -1e9, vistoTs: -1e9, extraMismo: 0 };
+let colaMovimientos = Promise.resolve();
+let pendientesGuardado = 0;
+let feedbackSeq = 0;
+
+// Si hay varios códigos en la imagen, usa el que está más cerca del centro (el que apuntás).
+function elegirCodigoCentral(codes, video){
+  if(codes.length === 1) return codes[0];
+  const cx = video.videoWidth / 2, cy = video.videoHeight / 2;
+  let mejor = codes[0], mejorDist = Infinity;
+  for(const c of codes){
+    const b = c.boundingBox;
+    if(!b) continue;
+    const d = Math.hypot(b.x + b.width / 2 - cx, b.y + b.height / 2 - cy);
+    if(d < mejorDist){ mejorDist = d; mejor = c; }
+  }
+  return mejor;
+}
+
+// Evita contar dos veces la misma caja: un código distinto se acepta enseguida, pero el MISMO código
+// solo se vuelve a aceptar si pasó un rato Y salió de la vista (mientras lo sigas apuntando, no se repite).
+function debeAceptarLectura(code, now){
+  const L = lecturaPrevia;
+  if(code === L.code){
+    const desdeVisto = now - L.vistoTs;
+    L.vistoTs = now;
+    if((now - L.aceptadoTs) < (1200 + L.extraMismo) || desdeVisto < 500) return false;
+    L.aceptadoTs = now;
+    L.extraMismo = 0;
+    return true;
+  }
+  if(now - L.aceptadoTs < 350) return false; // evita ráfagas de lecturas mezcladas
+  lecturaPrevia = { code, aceptadoTs: now, vistoTs: now, extraMismo: 0 };
+  return true;
+}
+
 function handleScanResult(code){
   if(scanTarget === 'movimiento'){
-    applyMovementScan(code);
+    if(!debeAceptarLectura(code, performance.now())) return;
+    procesarMovimientoEscaneado(code);
     return; // la cámara sigue activa para encadenar más escaneos
   }
   beep(true);
@@ -1713,68 +1909,92 @@ function handleScanResult(code){
   }
 }
 
-async function applyMovementScan(code){
-  scanPaused = true; // evita leer el mismo código varias veces seguidas
-
-  const dep = $('mDeposito').value;
-  const arr = dep === 'jk' ? itemsJK : items;
-  const item = encontrarItemPorCodigo(code, arr);
-  const tipo = $('mTipo').value;
-  const cantidad = parseInt($('mCantidad').value, 10) || 1;
-  let huboError = false;
-
-  if(!item){
-    huboError = true;
-    beep(false);
-    scanFeedback(`✕ Código sin coincidencia en el Depósito ${dep === 'jk' ? 'JK' : 'Gallegos'}: ${code}`, false);
-  } else {
-    try{
-      if(tipo === 'transferencia'){
-        const destino = nombreCortoDep(dep === 'jk' ? 'gallegos' : 'jk');
-        const r = await transferirItem(dep, item.id, cantidad, '');
-        if(!r || r.error){
-          huboError = true;
-          beep(false);
-          scanFeedback(r && r.error === 'sin-stock'
-            ? `✕ Stock insuficiente en ${nombreCortoDep(dep)} de ${item.modelo} ${item.color} T${item.talle} (disponible: ${r.disponible})`
-            : `✕ La suela ya no existe en ${nombreCortoDep(dep)}`, false);
-        } else {
-          $('mItem').value = item.id;
-          $('mItemInput').value = labelDeItem(r.origen);
-          beep(true);
-          scanFeedback(`✓ Traspaso aplicado: ${item.modelo} ${item.color} T${item.talle} · ${nombreCortoDep(dep)} → ${destino} (${cantidad})${r.creadoEnDestino ? ' · se creó en ' + destino : ''}`, true);
-        }
-        setTimeout(() => { scanPaused = false; }, huboError ? 2200 : 1400);
-        return;
-      }
-      const resultado = await actualizarItemPorId(dep, item.id, (it) => {
-        const nuevaCantidad = it.cantidad + (tipo === 'entrada' ? cantidad : -cantidad);
-        if(tipo === 'salida' && nuevaCantidad < 0) return null;
-        it.cantidad = nuevaCantidad;
-        return it;
-      });
-      if(resultado.cancelado){
-        huboError = true;
-        beep(false);
-        scanFeedback(`✕ Stock insuficiente de ${item.modelo} ${item.color} T${item.talle}`, false);
-      } else {
-        await addMovimiento({ itemId: item.id, deposito: dep, tipo, cantidad, nota: '', fecha: todayStr(), ts: Date.now(), stockResultante: resultado.item.cantidad });
-        $('mItem').value = item.id;
-        $('mItemInput').value = labelDeItem(resultado.item);
-        beep(true);
-        scanFeedback(`✓ ${tipo === 'entrada' ? 'Entrada' : 'Salida'} aplicada: ${item.modelo} ${item.color} T${item.talle} (${tipo === 'entrada' ? '+' : '-'}${cantidad})`, true);
-      }
-    }catch(e){
-      huboError = true;
-      beep(false);
-      scanFeedback('✕ No se pudo guardar (revisá tu conexión) — probá de nuevo.', false);
-    }
-  }
-
-  setTimeout(() => { scanPaused = false; }, huboError ? 2200 : 1400);
+function actualizarEstadoGuardado(){
+  if(!$('scanOverlay').classList.contains('show')) return;
+  $('scanStatus').textContent = pendientesGuardado > 0 ? `⏳ Guardando ${pendientesGuardado}…` : '✓ Todo guardado';
 }
 
-function scanFeedback(msg, ok){
+// Un error nunca se pierde: con la cámara abierta sale en rojo dentro de la ventana;
+// si ya la cerraste, aparece un cartel.
+function avisarError(msg){
+  beep(false);
+  if($('scanOverlay').classList.contains('show')) scanFeedback(msg, false);
+  else alert(msg);
+}
+
+async function ejecutarMovimientoEscaneado(dep, item, tipo, cantidad){
+  if(tipo === 'transferencia'){
+    const r = await transferirItem(dep, item.id, cantidad, '');
+    if(!r || r.error){
+      return { ok: false, motivo: r && r.error === 'sin-stock'
+        ? `no alcanza el stock en ${nombreCortoDep(dep)} (disponible: ${r.disponible})`
+        : 'la suela ya no existe en ese depósito' };
+    }
+    const destino = nombreCortoDep(dep === 'jk' ? 'gallegos' : 'jk');
+    return { ok: true, stock: r.origen.cantidad, itemFinal: r.origen, extra: r.creadoEnDestino ? ` · se creó en ${destino}` : '' };
+  }
+  const r = await aplicarMovimiento(dep, item.id, tipo, cantidad, '');
+  if(r.error === 'sin-stock') return { ok: false, motivo: `stock insuficiente (disponible: ${r.disponible})` };
+  if(r.error) return { ok: false, motivo: 'la suela ya no existe en ese depósito' };
+  return { ok: true, stock: r.item.cantidad, itemFinal: r.item, extra: '' };
+}
+
+function procesarMovimientoEscaneado(code){
+  const dep = $('mDeposito').value;
+  const arr = dep === 'jk' ? itemsJK : items;
+  const tipo = $('mTipo').value;
+  const cantidad = parseInt($('mCantidad').value, 10) || 1;
+  const item = encontrarItemPorCodigo(code, arr);
+
+  if(!item){
+    lecturaPrevia.extraMismo = 1000; // un código inválido espera más antes de repetir el aviso
+    avisarError(`✕ Código sin coincidencia en el Depósito ${nombreCortoDep(dep)}: ${code}`);
+    return;
+  }
+
+  const desc = `${item.modelo} ${item.color} T${item.talle}`;
+  const destino = nombreCortoDep(dep === 'jk' ? 'gallegos' : 'jk');
+  const etiqueta = tipo === 'transferencia' ? `Traspaso ${nombreCortoDep(dep)} → ${destino}` : (tipo === 'entrada' ? 'Entrada' : 'Salida');
+  const detalle = tipo === 'transferencia' ? `${cantidad}` : `${tipo === 'entrada' ? '+' : '-'}${cantidad}`;
+
+  // Respuesta inmediata (sonido + verde) cuando los datos que ya tiene la página indican que va a salir bien.
+  // El guardado real sigue en segundo plano; si fallara, se avisa en rojo y con sonido de error.
+  const alcanza = tipo === 'entrada' || item.cantidad >= cantidad;
+  let idAviso = null;
+  if(alcanza){
+    beep(true);
+    idAviso = scanFeedback(`✓ ${etiqueta}: ${desc} (${detalle}) · guardando…`, true);
+  }
+
+  pendientesGuardado++;
+  actualizarEstadoGuardado();
+
+  // Los guardados se hacen de a uno, en orden, así varios escaneos seguidos no chocan entre sí.
+  colaMovimientos = colaMovimientos.then(async () => {
+    let res;
+    try{ res = await ejecutarMovimientoEscaneado(dep, item, tipo, cantidad); }
+    catch(e){ res = { ok: false, motivo: 'sin conexión o error al guardar' }; }
+    pendientesGuardado--;
+
+    if(res.ok){
+      $('mItem').value = item.id;
+      $('mItemInput').value = labelDeItem(res.itemFinal);
+      const texto = `✓ ${etiqueta}: ${desc} (${detalle}) · stock ${res.stock}${res.extra || ''}`;
+      if(idAviso === null){            // la página creía que no alcanzaba, pero el dato real sí: se confirma ahora
+        beep(true);
+        scanFeedback(texto, true);
+      } else if(idAviso === feedbackSeq){ // sigue en pantalla el aviso de ESTE escaneo: se completa sin repetir el destello
+        escribirFeedback(texto);
+      }
+    } else {
+      avisarError(`✕ NO SE GUARDÓ ${etiqueta}: ${desc} — ${res.motivo}`);
+    }
+    actualizarEstadoGuardado();
+  });
+}
+/* ---- FIN LECTURA RÁPIDA ---- */
+
+function escribirFeedback(msg){
   // El aviso vive dentro de la ventana de la cámara y se queda hasta el próximo escaneo,
   // así da tiempo a leerlo. La hora ayuda a distinguir un aviso nuevo de uno anterior.
   const el = $('scanFeedback');
@@ -1782,12 +2002,17 @@ function scanFeedback(msg, ok){
   const hora = document.createElement('small');
   hora.textContent = new Date().toLocaleTimeString('es-AR', { hour:'2-digit', minute:'2-digit', second:'2-digit' });
   el.appendChild(hora);
-  el.className = 'scan-feedback show ' + (ok ? 'ok' : 'bad');
+}
+
+function scanFeedback(msg, ok){
+  escribirFeedback(msg);
+  $('scanFeedback').className = 'scan-feedback show ' + (ok ? 'ok' : 'bad');
 
   const fl = $('scanFlash');
   fl.className = 'scan-flash';
   void fl.offsetWidth; // reinicia la animación aunque el resultado sea igual al anterior
   fl.className = 'scan-flash ' + (ok ? 'ok' : 'bad');
+  return ++feedbackSeq;
 }
 
 function closeScanner(){
@@ -1801,6 +2026,7 @@ function closeScanner(){
     scanStream = null;
   }
   $('scanOverlay').classList.remove('show');
+  if(renderPendiente){ renderPendiente = false; render(); } // se dibuja lo que quedó pendiente mientras escaneabas
 }
 
 $('switchCamBtn').addEventListener('click', async () => {
@@ -1809,11 +2035,34 @@ $('switchCamBtn').addEventListener('click', async () => {
   const elegida = camarasDisponibles[camaraIndexActual];
   guardarCamaraPreferida(elegida.deviceId);
   try{
-    await iniciarStream({ video: { deviceId: { exact: elegida.deviceId } } });
+    await iniciarStream(restriccionesCamara(elegida.deviceId));
     $('scanStatus').textContent = elegida.label ? `Cámara cambiada: ${elegida.label}` : 'Cámara cambiada.';
   }catch(e){
     $('scanStatus').textContent = 'No se pudo cambiar de cámara.';
   }
+});
+
+$('calidadBtn').addEventListener('click', async () => {
+  const sig = ORDEN_CALIDAD[(ORDEN_CALIDAD.indexOf(leerCalidad()) + 1) % ORDEN_CALIDAD.length];
+  guardarCalidad(sig);
+  $('calidadBtn').textContent = CALIDADES[sig].etiqueta;
+  if(!scanStream) return;
+  let devId = null;
+  try{ devId = scanStream.getVideoTracks()[0].getSettings().deviceId || null; }catch(e){}
+  try{
+    await iniciarStream(restriccionesCamara(devId));
+    $('scanStatus').textContent = `Calidad: ${CALIDADES[sig].etiqueta}`;
+  }catch(e){
+    $('scanStatus').textContent = 'No se pudo cambiar la calidad en este celular.';
+  }
+});
+
+$('zoomRange').addEventListener('input', async () => {
+  if(!scanStream) return;
+  const z = parseFloat($('zoomRange').value);
+  $('zoomLabel').textContent = z.toFixed(1) + '×';
+  guardarZoom(z);
+  try{ await scanStream.getVideoTracks()[0].applyConstraints({ advanced: [{ zoom: z }] }); }catch(e){}
 });
 
 $('flashBtn').addEventListener('click', async () => {
